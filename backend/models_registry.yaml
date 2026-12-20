@@ -1,0 +1,73 @@
+# Config-driven model catalog for SurfInspect V0.1.
+# Add future models (Model A2, U-Net segmentation, Model B2, etc.) here
+# without changing API routes or UI code.
+
+models:
+  - model_id: demo_supervised_v1
+    adapter: app.ml.adapters.mock_adapter:MockSupervisedAdapter
+    enabled: true
+    display_name: "Demo supervised detector"
+    family: supervised_detection
+    version: "1.0.0-demo"
+    dataset: "NEU-DET (simulated)"
+    trained_from_scratch: true
+    description: "Deterministic mock detector for testing end-to-end uploads, bounding boxes, severity, analytics, and PDF reports without requiring GPU weights."
+    caveat: "Simulated output for pipeline testing only. Replace or pair with a trained checkpoint for real inspection."
+    classes:
+      - crazing
+      - inclusion
+      - patches
+      - pitted_surface
+      - rolled-in_scale
+      - scratches
+    params: {}
+
+  - model_id: demo_anomaly_v1
+    adapter: app.ml.adapters.mock_adapter:MockAnomalyAdapter
+    enabled: true
+    display_name: "Demo anomaly detector"
+    family: unsupervised_anomaly
+    version: "1.0.0-demo"
+    dataset: "Clean steel surface (simulated)"
+    trained_from_scratch: true
+    description: "Deterministic mock reconstruction-error detector that produces an anomaly score, threshold decision, and residual heatmap PNG."
+    caveat: "Simulated output for pipeline testing only. Replace with a calibrated autoencoder checkpoint for real anomaly detection."
+    classes: []
+    params: {}
+
+  - model_id: model_a1_resnet_fpn
+    adapter: app.ml.adapters.legacy_model_a:LegacyModelAAdapter
+    enabled: true
+    display_name: "Model A1 supervised detector"
+    family: supervised_detection
+    version: "1.0.0"
+    dataset: "NEU-DET"
+    trained_from_scratch: null
+    description: "Supervised object detector loaded read-only from the existing SurfInspect inference module and neu_det_detector_best.pt checkpoint."
+    caveat: "Requires PyTorch, the matching neu_det_yolo repository, and models/neu_det_detector_best.pt. Verify checkpoint training provenance."
+    classes:
+      - crazing
+      - inclusion
+      - patches
+      - pitted_surface
+      - rolled-in_scale
+      - scratches
+    params:
+      checkpoint_env: SURFINSPECT_MODEL_A_CHECKPOINT
+      checkpoint_rel: models/neu_det_detector_best.pt
+
+  - model_id: model_b1_autoencoder
+    adapter: app.ml.adapters.legacy_model_b:LegacyModelBAdapter
+    enabled: true
+    display_name: "Model B1 convolutional autoencoder"
+    family: unsupervised_anomaly
+    version: "1.0.0"
+    dataset: "Fraunhofer steel plates"
+    trained_from_scratch: true
+    description: "Unsupervised reconstruction-error model loaded read-only from the existing SurfInspect inference module and autoencoder_best.pt checkpoint."
+    caveat: "Trained on Fraunhofer grayscale steel plates (~2448×2050), not NEU-DET. Requires PyTorch, the sibling autoencoder repo, and a calibrated checkpoint."
+    classes: []
+    params:
+      checkpoint_env: SURFINSPECT_AUTOENCODER_CHECKPOINT
+      checkpoint_rel: models/autoencoder_best.pt
+      calibration_rel: models/calibration.json
