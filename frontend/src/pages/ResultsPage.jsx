@@ -298,6 +298,21 @@ export default function ResultsPage({ runId, onNavigate }) {
                       </div>
                     )}
 
+                    {out.xai?.method && (
+                      <div className="row-between small muted">
+                        <span>
+                          XAI ({out.xai.method}
+                          {out.meta?.xai_target ? ` · ${out.meta.xai_target}` : ''})
+                        </span>
+                        <span className="mono">
+                          {out.xai.status}
+                          {typeof out.meta?.xai_explained_count === 'number'
+                            ? ` (${out.meta.xai_explained_count})`
+                            : ''}
+                        </span>
+                      </div>
+                    )}
+
                     {out.family === 'supervised_detection' && out.status === 'success' && (
                       out.detections.length === 0 ? (
                         <div className="small muted">No known defects detected.</div>

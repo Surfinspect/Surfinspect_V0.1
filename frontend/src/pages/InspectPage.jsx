@@ -376,29 +376,78 @@ export default function InspectPage({ models, onNavigate }) {
               />
             </div>
 
-            {Object.entries(activeParamFields).map(([key, spec]) => (
-              <div key={key} className="field">
-                <div className="row-between">
-                  <label className="field-label" htmlFor={`param-${key}`}>{spec.label}</label>
-                  <span className="mono small muted">
-                    {Number(params[key] ?? spec.default).toFixed(2)}
-                  </span>
+            {Object.entries(activeParamFields).map(([key, spec]) => {
+              const currentVal = params[key] ?? spec.default
+              if (spec.type === 'bool') {
+                return (
+                  <div key={key} className="field">
+                    <label
+                      className="row"
+                      htmlFor={`param-${key}`}
+                      style={{ gap: 8, cursor: isRunning ? 'not-allowed' : 'pointer' }}
+                    >
+                      <input
+                        id={`param-${key}`}
+                        type="checkbox"
+                        checked={Boolean(currentVal)}
+                        disabled={isRunning}
+                        onChange={(e) =>
+                          setParams((prev) => ({ ...prev, [key]: e.target.checked }))
+                        }
+                      />
+                      <span className="field-label" style={{ margin: 0 }}>{spec.label}</span>
+                    </label>
+                    {spec.description && <span className="field-hint">{spec.description}</span>}
+                  </div>
+                )
+              }
+
+              if (spec.type === 'select') {
+                return (
+                  <div key={key} className="field">
+                    <label className="field-label" htmlFor={`param-${key}`}>{spec.label}</label>
+                    <select
+                      id={`param-${key}`}
+                      className="select"
+                      value={String(currentVal)}
+                      disabled={isRunning}
+                      onChange={(e) =>
+                        setParams((prev) => ({ ...prev, [key]: e.target.value }))
+                      }
+                    >
+                      {(spec.options || []).map((opt) => (
+                        <option key={opt} value={opt}>{opt}</option>
+                      ))}
+                    </select>
+                    {spec.description && <span className="field-hint">{spec.description}</span>}
+                  </div>
+                )
+              }
+
+              return (
+                <div key={key} className="field">
+                  <div className="row-between">
+                    <label className="field-label" htmlFor={`param-${key}`}>{spec.label}</label>
+                    <span className="mono small muted">
+                      {Number(currentVal).toFixed(spec.type === 'int' ? 0 : 2)}
+                    </span>
+                  </div>
+                  <input
+                    id={`param-${key}`}
+                    type="range"
+                    min={spec.min ?? 0}
+                    max={spec.max ?? 1}
+                    step={spec.step ?? 0.05}
+                    value={currentVal}
+                    disabled={isRunning}
+                    onChange={(e) =>
+                      setParams((prev) => ({ ...prev, [key]: Number(e.target.value) }))
+                    }
+                  />
+                  {spec.description && <span className="field-hint">{spec.description}</span>}
                 </div>
-                <input
-                  id={`param-${key}`}
-                  type="range"
-                  min={spec.min ?? 0}
-                  max={spec.max ?? 1}
-                  step={spec.step ?? 0.05}
-                  value={params[key] ?? spec.default}
-                  disabled={isRunning}
-                  onChange={(e) =>
-                    setParams((prev) => ({ ...prev, [key]: Number(e.target.value) }))
-                  }
-                />
-                {spec.description && <span className="field-hint">{spec.description}</span>}
-              </div>
-            ))}
+              )
+            })}
 
             <div className="field">
               <div className="row-between">

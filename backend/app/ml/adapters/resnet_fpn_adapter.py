@@ -18,7 +18,16 @@ from typing import Any
 
 from app.core.config import BACKEND_ROOT, get_settings
 from app.ml.base import BaseModelAdapter, RawDetection, RawModelResult
+from app.ml.xai.gradcam import (
+    VALID_GRADCAM_TARGETS,
+    DetectionTarget,
+    FPNGradCAMHook,
+    compute_fpn_gradcam,
+    validate_gradcam_target,
+)
 from app.schemas.common import ModelCapabilities, ParamFieldSchema
+
+FPN_GRADCAM_LAYERS = ("smooth_p3", "smooth_p4", "smooth_p5")
 
 DEFAULT_IMG_SIZE = 320
 DEFAULT_FPN_STRIDES = (8, 16, 32)
@@ -98,7 +107,7 @@ def _iou_batch_np(boxes_a, boxes_b):
     return inter_area / union
 
 
-def _nms_greedy_per_class(boxes, scores, classes, iou_threshold: float):
+def _nms_greedy_per_class(boxes, scores, classes, iou_threshold: float, indices=None):
     import numpy as np
 
     if len(boxes) == 0:
@@ -106,7 +115,9 @@ def _nms_greedy_per_class(boxes, scores, classes, iou_threshold: float):
             np.zeros((0, 4), dtype=np.float32),
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.int64),
+            np.zeros((0,), dtype=np.int64),
         )
+    src_idx = np.arange(len(boxes), dtype=np.int64) if indices is None else np.asarray(indices, dtype=np.int64)
     keep_all: list[int] = []
     for c in np.unique(classes):
         class_mask = np.where(classes == c)[0]
@@ -122,7 +133,7 @@ def _nms_greedy_per_class(boxes, scores, classes, iou_threshold: float):
             order = rest[ious <= iou_threshold]
     keep_arr = np.asarray(keep_all, dtype=np.int64)
     keep_arr = keep_arr[np.argsort(-scores[keep_arr])]
-    return boxes[keep_arr], scores[keep_arr], classes[keep_arr]
+    return boxes[keep_arr], scores[keep_arr], classes[keep_arr], src_idx[keep_arr]
 
 
 def _soft_nms_per_class(
@@ -133,6 +144,7 @@ def _soft_nms_per_class(
     sigma: float,
     score_threshold: float,
     method: str,
+    indices=None,
 ):
     import numpy as np
 
@@ -141,7 +153,9 @@ def _soft_nms_per_class(
             np.zeros((0, 4), dtype=np.float32),
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.int64),
+            np.zeros((0,), dtype=np.int64),
         )
+    src_idx = np.arange(len(boxes), dtype=np.int64) if indices is None else np.asarray(indices, dtype=np.int64)
     keep_indices = []
     keep_scores = []
     for c in np.unique(classes):
@@ -182,16 +196,27 @@ def _soft_nms_per_class(
             np.zeros((0, 4), dtype=np.float32),
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.int64),
+            np.zeros((0,), dtype=np.int64),
         )
     all_idx = np.concatenate(keep_indices, axis=0)
     all_scores = np.concatenate(keep_scores, axis=0)
     order = np.argsort(-all_scores)
-    return boxes[all_idx[order]], all_scores[order], classes[all_idx[order]]
+    chosen = all_idx[order]
+    return boxes[chosen], all_scores[order], classes[chosen], src_idx[chosen]
 
 
-def _apply_nms(boxes, scores, classes, nms_thresh: float, nms_mode: str, soft_nms_sigma: float, score_threshold: float):
+def _apply_nms(
+    boxes,
+    scores,
+    classes,
+    nms_thresh: float,
+    nms_mode: str,
+    soft_nms_sigma: float,
+    score_threshold: float,
+    indices=None,
+):
     if nms_mode == "greedy":
-        return _nms_greedy_per_class(boxes, scores, classes, iou_threshold=nms_thresh)
+        return _nms_greedy_per_class(boxes, scores, classes, iou_threshold=nms_thresh, indices=indices)
     if nms_mode == "soft_gaussian":
         return _soft_nms_per_class(
             boxes,
@@ -201,6 +226,7 @@ def _apply_nms(boxes, scores, classes, nms_thresh: float, nms_mode: str, soft_nm
             sigma=soft_nms_sigma,
             score_threshold=score_threshold,
             method="gaussian",
+            indices=indices,
         )
     if nms_mode == "soft_linear":
         return _soft_nms_per_class(
@@ -211,8 +237,34 @@ def _apply_nms(boxes, scores, classes, nms_thresh: float, nms_mode: str, soft_nm
             sigma=soft_nms_sigma,
             score_threshold=score_threshold,
             method="linear",
+            indices=indices,
         )
     raise ValueError(f"Unsupported nms_mode: {nms_mode!r}")
+
+
+def _match_unflipped_anchors(kept_boxes, kept_scores, kept_classes, cand_boxes, cand_scores, cand_classes, cand_anchors):
+    """Map kept (possibly WBF-fused) boxes to their best matching unflipped anchor indices."""
+    import numpy as np
+
+    targets: list[DetectionTarget] = []
+    if len(kept_boxes) == 0 or len(cand_boxes) == 0:
+        return targets
+
+    for box, score, cls_id in zip(kept_boxes, kept_scores, kept_classes):
+        same_cls = np.where(cand_classes == cls_id)[0]
+        pool = same_cls if len(same_cls) > 0 else np.arange(len(cand_boxes), dtype=np.int64)
+        ious = _iou_batch_np(box[None, :], cand_boxes[pool])[0]
+        # Prefer high IoU candidates; tie-break with candidate confidence
+        best_pos = int(np.argmax(ious * 1.0 + 0.01 * cand_scores[pool]))
+        best_i = int(pool[best_pos])
+        targets.append(
+            DetectionTarget(
+                anchor_idx=int(cand_anchors[best_i]),
+                class_id=int(cls_id),
+                score=float(score),
+            )
+        )
+    return targets
 
 
 def _merge_boxes_wbf(boxes, scores, classes, n_views: int = 2, iou_threshold: float = 0.55):
@@ -361,7 +413,7 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
         self._lock = threading.Lock()
 
     def capabilities(self) -> ModelCapabilities:
-        return ModelCapabilities(bounding_boxes=True)
+        return ModelCapabilities(bounding_boxes=True, gradcam=True)
 
     def params_schema(self) -> dict[str, ParamFieldSchema]:
         default_nms_mode = str(self.params_config.get("default_nms_mode", "greedy"))
@@ -394,6 +446,19 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 label="Horizontal-flip TTA (WBF)",
                 default=default_tta,
                 description="Average original and horizontally flipped predictions using Weighted Box Fusion.",
+            ),
+            "enable_gradcam": ParamFieldSchema(
+                type="bool",
+                label="Enable Grad-CAM explainability",
+                default=False,
+                description="Compute a Grad-CAM sensitivity overlay from FPN layers for detected defects.",
+            ),
+            "gradcam_target": ParamFieldSchema(
+                type="select",
+                label="Grad-CAM target",
+                default="top_detection",
+                options=list(VALID_GRADCAM_TARGETS),
+                description="Explain only the top detection or aggregate all kept detections.",
             ),
         }
         if self.params_config.get("thresholds_rel"):
@@ -473,6 +538,14 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 )
 
             num_anchors_per_cell = len(fpn_scales[0]) * len(aspect_ratios)
+            level_ranges: list[tuple[int, int]] = []
+            offset = 0
+            for stride, scales in zip(fpn_strides, fpn_scales):
+                grid = img_size // stride
+                count = grid * grid * len(scales) * len(aspect_ratios)
+                level_ranges.append((offset, offset + count))
+                offset += count
+
             model = _build_resnet_fpn_model(num_classes, num_anchors_per_cell).to(device)
             model.load_state_dict(state, strict=True)
             model.eval()
@@ -489,6 +562,7 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 "is_ema": is_ema,
                 "loss_mode": loss_mode,
                 "num_anchors": int(anchors_np.shape[0]),
+                "level_ranges": level_ranges,
             }
             self.device = str(device)
             self.classes = class_names
@@ -547,7 +621,9 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 np.zeros((0, 4), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0,), dtype=np.int64),
+                np.zeros((0,), dtype=np.int64),
             )
+        anchor_indices = torch.nonzero(keep_mask, as_tuple=False).squeeze(1)
         boxes_t = decoded[keep_mask]
         scores_t = combined[keep_mask]
         classes_t = class_idx[keep_mask]
@@ -556,7 +632,13 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
             boxes_t = boxes_t[topk]
             scores_t = scores_t[topk]
             classes_t = classes_t[topk]
-        return boxes_t.cpu().numpy(), scores_t.cpu().numpy(), classes_t.cpu().numpy()
+            anchor_indices = anchor_indices[topk]
+        return (
+            boxes_t.detach().cpu().numpy(),
+            scores_t.detach().cpu().numpy(),
+            classes_t.detach().cpu().numpy(),
+            anchor_indices.detach().cpu().numpy(),
+        )
 
     def predict(
         self,
@@ -592,6 +674,14 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 self.params_config.get("default_use_per_class_thresh", self._thresholds_path is not None),
             )
         )
+        enable_gradcam = bool(params.get("enable_gradcam", False))
+        raw_gradcam_target = params.get("gradcam_target", "top_detection")
+        gradcam_target_error: str | None = None
+        try:
+            gradcam_target = validate_gradcam_target(str(raw_gradcam_target))
+        except ValueError as exc:
+            gradcam_target = "top_detection"
+            gradcam_target_error = str(exc)
 
         per_class_thresh = None
         if use_pc and self._thresholds_path is not None:
@@ -602,6 +692,11 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
 
         pre_thresh = min(per_class_thresh) if per_class_thresh is not None else obj_thresh
         soft_floor = max(0.001, min(pre_thresh, 0.01))
+
+        xai_method: str | None = None
+        xai_status = "not_available"
+        xai_heatmap_bytes: bytes | None = None
+        xai_meta: dict[str, Any] = {}
 
         try:
             with Image.open(image_path) as raw_img:
@@ -617,51 +712,156 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 chw = (chw - mean) / std
             tensor = torch.from_numpy(chw).unsqueeze(0).to(self._torch_device)
 
-            with self._lock, torch.no_grad():
-                if tta_hflip:
-                    flipped = torch.flip(tensor, dims=[-1])
-                    batch = torch.cat([tensor, flipped], dim=0)
-                    obj, cls_logits, box_deltas = self._model(batch)
-                    b1, s1, c1 = self._decode_candidates(
-                        obj[0:1], cls_logits[0:1], box_deltas[0:1], img_size, pre_thresh, False
+            with self._lock:
+                self._model.eval()
+                if enable_gradcam and gradcam_target_error is None:
+                    # Single gradient-enabled forward pass on the unflipped view only.
+                    # Never accumulates gradients on parameters and always cleans up hooks.
+                    with FPNGradCAMHook(self._model, FPN_GRADCAM_LAYERS) as hook:
+                        with torch.enable_grad():
+                            obj_orig, cls_orig, box_orig = self._model(tensor)
+                        saved_activations = dict(hook.activations)
+                    b1, s1, c1, a1 = self._decode_candidates(
+                        obj_orig.detach(), cls_orig.detach(), box_orig.detach(), img_size, pre_thresh, False
                     )
-                    b2, s2, c2 = self._decode_candidates(
-                        obj[1:2], cls_logits[1:2], box_deltas[1:2], img_size, pre_thresh, True
+                    if tta_hflip:
+                        with torch.no_grad():
+                            flipped = torch.flip(tensor, dims=[-1])
+                            obj_flip, cls_flip, box_flip = self._model(flipped)
+                        b2, s2, c2, a2 = self._decode_candidates(
+                            obj_flip, cls_flip, box_flip, img_size, pre_thresh, True
+                        )
+                        b1_n, s1_n, c1_n, a1_n = _apply_nms(
+                            b1, s1, c1, nms_thresh, "greedy", soft_nms_sigma, soft_floor, indices=a1
+                        )
+                        b2_n, s2_n, c2_n, _ = _apply_nms(
+                            b2, s2, c2, nms_thresh, "greedy", soft_nms_sigma, soft_floor, indices=a2
+                        )
+                        boxes_np, scores_np, classes_np = _merge_boxes_wbf(
+                            np.concatenate([b1_n, b2_n], axis=0),
+                            np.concatenate([s1_n, s2_n], axis=0),
+                            np.concatenate([c1_n, c2_n], axis=0),
+                            n_views=2,
+                            iou_threshold=0.55,
+                        )
+                        cand_indices = None
+                    else:
+                        boxes_np, scores_np, classes_np, cand_indices = b1, s1, c1, a1
+
+                    boxes_out, scores_out, classes_out, kept_anchors = _apply_nms(
+                        boxes_np, scores_np, classes_np, nms_thresh, nms_mode, soft_nms_sigma, soft_floor, indices=cand_indices
                     )
-                    b1, s1, c1 = _apply_nms(b1, s1, c1, nms_thresh, "greedy", soft_nms_sigma, soft_floor)
-                    b2, s2, c2 = _apply_nms(b2, s2, c2, nms_thresh, "greedy", soft_nms_sigma, soft_floor)
-                    boxes_np, scores_np, classes_np = _merge_boxes_wbf(
-                        np.concatenate([b1, b2], axis=0),
-                        np.concatenate([s1, s2], axis=0),
-                        np.concatenate([c1, c2], axis=0),
-                        n_views=2,
-                        iou_threshold=0.55,
-                    )
+                    if per_class_thresh is not None and len(boxes_out) > 0:
+                        thr_arr = np.asarray(per_class_thresh, dtype=np.float32)
+                        keep = scores_out >= thr_arr[classes_out]
+                        boxes_out, scores_out, classes_out, kept_anchors = (
+                            boxes_out[keep], scores_out[keep], classes_out[keep], kept_anchors[keep]
+                        )
+                    elif len(boxes_out) > 0:
+                        keep = scores_out >= obj_thresh
+                        boxes_out, scores_out, classes_out, kept_anchors = (
+                            boxes_out[keep], scores_out[keep], classes_out[keep], kept_anchors[keep]
+                        )
+
+                    if len(boxes_out) > 100:
+                        boxes_out, scores_out, classes_out, kept_anchors = (
+                            boxes_out[:100], scores_out[:100], classes_out[:100], kept_anchors[:100]
+                        )
+
+                    xai_method = "gradcam"
+                    if len(boxes_out) == 0:
+                        xai_status = "not_available"
+                        xai_meta = {"xai_target": gradcam_target, "xai_explained_count": 0}
+                    else:
+                        if tta_hflip:
+                            targets = _match_unflipped_anchors(
+                                boxes_out, scores_out, classes_out, b1, s1, c1, a1
+                            )
+                        else:
+                            targets = [
+                                DetectionTarget(anchor_idx=int(a), class_id=int(c), score=float(s))
+                                for a, c, s in zip(kept_anchors, classes_out, scores_out)
+                            ]
+                        try:
+                            cam_res = compute_fpn_gradcam(
+                                objectness=obj_orig,
+                                class_logits=cls_orig,
+                                activations=saved_activations,
+                                layer_names=FPN_GRADCAM_LAYERS,
+                                targets=targets,
+                                target_mode=gradcam_target,
+                                output_size=(orig_w, orig_h),
+                                anchor_level_ranges=self._cfg.get("level_ranges"),
+                            )
+                            xai_status = cam_res.status
+                            xai_heatmap_bytes = cam_res.heatmap_png_bytes
+                            xai_meta = {
+                                "xai_target": cam_res.target_mode,
+                                "xai_explained_count": cam_res.explained_count,
+                                "xai_active_layers": cam_res.active_layers or [],
+                                "xai_source_view": "unflipped_original",
+                            }
+                            if cam_res.error:
+                                xai_meta["xai_note"] = cam_res.error
+                        except Exception as xai_exc:
+                            xai_status = "failed"
+                            xai_heatmap_bytes = None
+                            xai_meta = {"xai_target": gradcam_target, "xai_note": str(xai_exc)}
+
+                    # Explicitly drop graph references before leaving the lock
+                    saved_activations.clear()
+                    del saved_activations, obj_orig, cls_orig, box_orig
                 else:
-                    obj, cls_logits, box_deltas = self._model(tensor)
-                    boxes_np, scores_np, classes_np = self._decode_candidates(
-                        obj, cls_logits, box_deltas, img_size, pre_thresh, False
+                    if enable_gradcam and gradcam_target_error is not None:
+                        xai_method = "gradcam"
+                        xai_status = "failed"
+                        xai_meta = {"xai_note": gradcam_target_error}
+
+                    with torch.no_grad():
+                        if tta_hflip:
+                            flipped = torch.flip(tensor, dims=[-1])
+                            batch = torch.cat([tensor, flipped], dim=0)
+                            obj, cls_logits, box_deltas = self._model(batch)
+                            b1, s1, c1, _ = self._decode_candidates(
+                                obj[0:1], cls_logits[0:1], box_deltas[0:1], img_size, pre_thresh, False
+                            )
+                            b2, s2, c2, _ = self._decode_candidates(
+                                obj[1:2], cls_logits[1:2], box_deltas[1:2], img_size, pre_thresh, True
+                            )
+                            b1, s1, c1, _ = _apply_nms(b1, s1, c1, nms_thresh, "greedy", soft_nms_sigma, soft_floor)
+                            b2, s2, c2, _ = _apply_nms(b2, s2, c2, nms_thresh, "greedy", soft_nms_sigma, soft_floor)
+                            boxes_np, scores_np, classes_np = _merge_boxes_wbf(
+                                np.concatenate([b1, b2], axis=0),
+                                np.concatenate([s1, s2], axis=0),
+                                np.concatenate([c1, c2], axis=0),
+                                n_views=2,
+                                iou_threshold=0.55,
+                            )
+                        else:
+                            obj, cls_logits, box_deltas = self._model(tensor)
+                            boxes_np, scores_np, classes_np, _ = self._decode_candidates(
+                                obj, cls_logits, box_deltas, img_size, pre_thresh, False
+                            )
+
+                    boxes_out, scores_out, classes_out, _ = _apply_nms(
+                        boxes_np, scores_np, classes_np, nms_thresh, nms_mode, soft_nms_sigma, soft_floor
                     )
+                    if per_class_thresh is not None and len(boxes_out) > 0:
+                        thr_arr = np.asarray(per_class_thresh, dtype=np.float32)
+                        keep = scores_out >= thr_arr[classes_out]
+                        boxes_out = boxes_out[keep]
+                        scores_out = scores_out[keep]
+                        classes_out = classes_out[keep]
+                    elif len(boxes_out) > 0:
+                        keep = scores_out >= obj_thresh
+                        boxes_out = boxes_out[keep]
+                        scores_out = scores_out[keep]
+                        classes_out = classes_out[keep]
 
-            boxes_out, scores_out, classes_out = _apply_nms(
-                boxes_np, scores_np, classes_np, nms_thresh, nms_mode, soft_nms_sigma, soft_floor
-            )
-            if per_class_thresh is not None and len(boxes_out) > 0:
-                thr_arr = np.asarray(per_class_thresh, dtype=np.float32)
-                keep = scores_out >= thr_arr[classes_out]
-                boxes_out = boxes_out[keep]
-                scores_out = scores_out[keep]
-                classes_out = classes_out[keep]
-            elif len(boxes_out) > 0:
-                keep = scores_out >= obj_thresh
-                boxes_out = boxes_out[keep]
-                scores_out = scores_out[keep]
-                classes_out = classes_out[keep]
-
-            if len(boxes_out) > 100:
-                boxes_out = boxes_out[:100]
-                scores_out = scores_out[:100]
-                classes_out = classes_out[:100]
+                    if len(boxes_out) > 100:
+                        boxes_out = boxes_out[:100]
+                        scores_out = scores_out[:100]
+                        classes_out = classes_out[:100]
 
             scale_x = float(orig_w) / float(img_size)
             scale_y = float(orig_h) / float(img_size)
@@ -684,6 +884,15 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 )
 
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            meta: dict[str, Any] = {
+                "model_input_size": [img_size, img_size],
+                "nms_mode": nms_mode,
+                "tta_hflip": tta_hflip,
+                "per_class_thresholds_used": per_class_thresh is not None,
+                "epoch": self._cfg.get("epoch"),
+                "is_ema": self._cfg.get("is_ema"),
+            }
+            meta.update(xai_meta)
             return RawModelResult(
                 model_id=self.model_id,
                 model_version=self.version,
@@ -691,14 +900,10 @@ class ResNetFPNDetectorAdapter(BaseModelAdapter):
                 status="success",
                 latency_ms=latency_ms,
                 detections=detections,
-                meta={
-                    "model_input_size": [img_size, img_size],
-                    "nms_mode": nms_mode,
-                    "tta_hflip": tta_hflip,
-                    "per_class_thresholds_used": per_class_thresh is not None,
-                    "epoch": self._cfg.get("epoch"),
-                    "is_ema": self._cfg.get("is_ema"),
-                },
+                xai_method=xai_method,
+                xai_status=xai_status,
+                xai_heatmap_png_bytes=xai_heatmap_bytes,
+                meta=meta,
             )
         except Exception as exc:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
