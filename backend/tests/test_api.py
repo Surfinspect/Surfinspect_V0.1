@@ -25,11 +25,11 @@ def _make_steel_image_bytes(width: int = 220, height: int = 180) -> bytes:
 
 
 @pytest.fixture()
-def client(tmp_path: Path):
+def client(tmp_path: Path, test_registry_path: Path):
     settings = Settings(
         database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         storage_dir=str(tmp_path / "storage"),
-        models_registry_path=str(Path(__file__).resolve().parents[1] / "models_registry.yaml"),
+        models_registry_path=str(test_registry_path),
         auth_enabled=False,
     )
     app = create_app(settings_override=settings)
@@ -46,15 +46,28 @@ def test_health_and_models(client: TestClient):
 
     models = client.get("/api/v1/models").json()
     ids = {m["model_id"] for m in models}
-    assert "demo_supervised_v1" in ids
-    assert "demo_anomaly_v1" in ids
+    assert "test_supervised" in ids
+    assert "test_anomaly" in ids
+
+
+def test_production_registry_excludes_demo_models():
+    import yaml
+
+    reg_path = Path(__file__).resolve().parents[1] / "models_registry.yaml"
+    data = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+    ids = {m["model_id"] for m in data["models"]}
+    assert "demo_supervised_v1" not in ids
+    assert "demo_anomaly_v1" not in ids
+    assert "p4_d2_rot50" in ids
+    assert "p4_e2_prob50_ema" in ids
+    assert "model_b1_autoencoder" in ids
 
 
 def test_rejects_invalid_upload(client: TestClient):
     res = client.post(
         "/api/v1/inspect/single",
         files={"file": ("malware.exe", b"not-an-image", "application/octet-stream")},
-        data={"model_ids": "demo_supervised_v1"},
+        data={"model_ids": "test_supervised"},
     )
     assert res.status_code == 400
     assert "Unsupported file type" in res.json()["detail"]
@@ -62,7 +75,7 @@ def test_rejects_invalid_upload(client: TestClient):
     res2 = client.post(
         "/api/v1/inspect/single",
         files={"file": ("broken.png", b"corrupt-bytes", "image/png")},
-        data={"model_ids": "demo_supervised_v1"},
+        data={"model_ids": "test_supervised"},
     )
     assert res2.status_code == 400
     assert "corrupted" in res2.json()["detail"]
@@ -74,7 +87,7 @@ def test_single_parallel_inspection_review_reports_and_analytics(client: TestCli
         "/api/v1/inspect/single",
         files={"file": ("plate_001.png", img_bytes, "image/png")},
         data={
-            "model_ids": json.dumps(["demo_supervised_v1", "demo_anomaly_v1"]),
+            "model_ids": json.dumps(["test_supervised", "test_anomaly"]),
             "params": json.dumps({"obj_thresh": 0.35, "anomaly_threshold": 0.35, "review_conf_thresh": 0.5}),
             "label": "Test plate 001",
         },
@@ -84,9 +97,9 @@ def test_single_parallel_inspection_review_reports_and_analytics(client: TestCli
     assert run["status"] == "completed"
     assert len(run["images"]) == 1
     img = run["images"][0]
-    assert "demo_supervised_v1" in img["model_results"]
-    assert "demo_anomaly_v1" in img["model_results"]
-    assert img["model_results"]["demo_anomaly_v1"]["anomaly"]["heatmap_url"] is not None
+    assert "test_supervised" in img["model_results"]
+    assert "test_anomaly" in img["model_results"]
+    assert img["model_results"]["test_anomaly"]["anomaly"]["heatmap_url"] is not None
 
     # Fetch stored original image safely
     file_res = client.get(img["original_image_url"])
@@ -136,7 +149,7 @@ def test_batch_inspection_and_stream(client: TestClient):
             ("files", ("a.png", img_a, "image/png")),
             ("files", ("b.png", img_b, "image/png")),
         ],
-        data={"model_ids": "demo_supervised_v1,demo_anomaly_v1", "label": "Shift batch"},
+        data={"model_ids": "test_supervised,test_anomaly", "label": "Shift batch"},
     )
     assert res.status_code == 202
     run_id = res.json()["id"]

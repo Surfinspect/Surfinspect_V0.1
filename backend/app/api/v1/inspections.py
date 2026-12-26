@@ -109,7 +109,7 @@ def _load_run_full(db: Session, run_id: str) -> InspectionRun | None:
 async def inspect_single(
     request: Request,
     file: UploadFile = File(...),
-    model_ids: str = Form("demo_supervised_v1"),
+    model_ids: str = Form("p4_d2_rot50"),
     params: str = Form("{}"),
     label: str = Form(""),
     db: Session = Depends(get_db),
@@ -174,7 +174,7 @@ async def inspect_single(
 async def inspect_batch(
     request: Request,
     files: list[UploadFile] = File(...),
-    model_ids: str = Form("demo_supervised_v1"),
+    model_ids: str = Form("p4_d2_rot50"),
     params: str = Form("{}"),
     label: str = Form(""),
     db: Session = Depends(get_db),

@@ -25,11 +25,11 @@ def _auth_header(token: str) -> dict[str, str]:
 
 
 @pytest.fixture()
-def auth_client(tmp_path: Path):
+def auth_client(tmp_path: Path, test_registry_path: Path):
     settings = Settings(
         database_url=f"sqlite:///{(tmp_path / 'auth_test.db').as_posix()}",
         storage_dir=str(tmp_path / "storage"),
-        models_registry_path=str(Path(__file__).resolve().parents[1] / "models_registry.yaml"),
+        models_registry_path=str(test_registry_path),
         auth_enabled=True,
         jwt_secret_key="test-secret-key-for-pytest-only",
         default_admin_username="admin",
@@ -118,7 +118,7 @@ def test_operator_rbac_and_account_lifecycle(auth_client: TestClient):
         "/api/v1/inspect/single",
         headers=_auth_header(op_token),
         files={"file": ("plate.png", _sample_png(), "image/png")},
-        data={"model_ids": "demo_supervised_v1"},
+        data={"model_ids": "test_supervised"},
     )
     assert insp.status_code == 200
     run_id = insp.json()["id"]
